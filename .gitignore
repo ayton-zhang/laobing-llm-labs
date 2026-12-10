@@ -14,3 +14,5 @@ __pycache__/
 *:WPSSyncID
 Interactive-*.ipynb
 LLM Course_1.ipynb
+task.md
+uv-cheat-sheet.md
