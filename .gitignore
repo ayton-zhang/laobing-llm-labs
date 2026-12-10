@@ -1,0 +1,16 @@
+# Secrets & local environment
+.env
+.env.*
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.vscode/
+
+# Large media & courseware files
+*.mp4
+*.pdf
+*.docx
+*:WPSSyncID
+Interactive-*.ipynb
+LLM Course_1.ipynb
