@@ -10,7 +10,6 @@ __pycache__/
 # Large media & courseware files
 *.mp4
 *.pdf
-*.docx
 *:WPSSyncID
 Interactive-*.ipynb
 LLM Course_1.ipynb
