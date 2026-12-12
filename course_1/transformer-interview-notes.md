@@ -278,13 +278,43 @@ out = weights @ V  # [B, H, T, d_v]
 
 例如 softmax 后的最后两行可以是 [0.3333, 0.3333, 0.3333, 0, 0] 和 [0.6652, 0.0900, 0.2447, 0, 0]。这说明 PAD Query 自己还可能读取真实 token，但 PAD Key 已经没有任何权重。若选择 Query 行清零，则这两行都变成 [0, 0, 0, 0, 0]，乘 V 后的本次注意力加权输出为零（不代表经过输出投影、残差等后整个 token 隐状态必为零）。
 
-### 疑难点
+### 疑难点：本次陪练中实际卡住的地方（按理解过程记录）
 
-- 为什么只 mask 最后一维（Key），不同时 mask 倒数第二维（Query）？讨论中最主要的疑问：PAD token 在 Q/K/V 中都是无效位置，为何标准 padding mask 只屏蔽列？原因是每个 Query 行的 softmax 和 V 加权求和独立进行。PAD Key 会污染其他真实 Query 的输出，必须屏蔽；PAD Query 只生成自身的无效输出，不会改变同层真实 Query 的结果。因此屏蔽 Key 是保证有效信息聚合所需的，清零 PAD Query 通常是可选的。
-- 为什么整列屏蔽，而不是每个 Query 单独选择哪些 PAD Key？PAD 是该样本 token 位置的属性，不随 Query 改变，因此所有 Query 共用同一组 PAD 列。Causal mask 才是依照 Query 位置变化；两者合并时使用 OR（True 表示禁止）。本次通过「我、爱、猫、PAD1、PAD2」的矩阵对照消除了这一混淆。
-- 为什么 Query 行清零可以放在 softmax 后？直接把一整行 score 填为 −∞，普通 softmax 会产生 NaN（没有有效归一化分母）；若全填 0，则 softmax 得到均匀分布而非全零。可在 softmax 后对 PAD Query 行权重清零，或在乘 V 后清零对应输出；也可以采用支持全屏蔽行的安全 softmax 或直接跳过无效 Query 的计算。对于左侧 padding 与 causal mask 组合、全 PAD 样本等，要特别处理全屏蔽行，而不是先制造 NaN 再寄希望于输出清零。
-- 不清零 PAD Query 的输出，为什么下一层仍不受污染？PAD 的非零隐状态会进入下一层，但下一层再次屏蔽对应 PAD Key，真实 Query 仍不会读取 PAD 的 V。标准 Transformer 的 LayerNorm、FFN、残差连接等均逐 token 操作，不会将 PAD 隐状态混入真实位置。前提是每层正确应用 mask，损失忽略无效监督目标，pooling 等下游操作也排除 PAD；存在其他跨 token 聚合操作时需另外处理。
-- 区分 scores、weights 和 V：scores 是缩放后的 QK^T（每个 Query-Key 对一个标量），weights 是 softmax 后的注意力权重，V 是每个 Key 位置所对应的内容向量，不是 score。讨论中曾对 Value 的术语产生疑问，需保持三者命名清晰。
+#### 1. 同一个 PAD token 在 Q 和 K 中都是假的，为什么只 mask Key？
+
+最初已能正确写出 `is_pad = attention_mask == 0`、`is_pad[:, None, None, :]`，也知道最后一维是 Key。但真正没有想通的是：「只要这个 token 是被 padding 的，那它就是个假的呀。那 Query 和 Key 的相对应的位置应该都处理掉才对啊。」因此反复追问为什么不同时屏蔽倒数第二维和最后一维。这里不是不会写代码，而是默认了同一个 PAD 位置作为 Q、K 时应该对称处理。
+
+突破点是把「无效位置」和「影响其他有效位置的计算」区分开。scores[i, j] 是第 i 个 Query 读取第 j 个 Key 的分数；softmax 沿 j 逐行独立计算，out[i] = Σ_j weights[i, j]·V[j]。屏蔽第 j 列，是切断所有 Query 读取 PAD 内容的路径；屏蔽第 i 行，是取消 PAD Query 自身的聚合。两个操作不是同一件事。
+
+一个具体反例：暂不考虑 causal mask，tokens = [我, 来了, PAD]，假设 V 分别是 10、20、999（标量仅用于简化演示，真实 V 是向量）。Key mask 后的三行权重分别为 [0.8, 0.2, 0]、[0.3, 0.7, 0]、[0.5, 0.5, 0]，乘 V 得到 12、17、15。第三行虽然是假的 Query 却得到非零结果 15，但删除第三行后，前两个结果仍为 12、17。反过来，如果没有屏蔽第三列，则 999 可能进入前两个有效 Query 的输出。无效的信息提供者必须被隔离，无效的信息接收者自身的输出则可忽略。
+
+#### 2. 为什么 padding mask 是整列，而不是每个 Query 自己独有的 mask？
+
+学生已经知道 causal mask 屏蔽不含对角线的上三角、padding mask 屏蔽 PAD 列，但随后仍追问：「应该是某个 Query 它自己独有的 mask 掉，对吧？」实际是将 causal mask 的逐行变化逻辑套用到了 padding mask 上。这也是用文字反复解释后依然不直观的原因。
+
+真正理解的节点是把上面的「我、爱、猫、PAD1、PAD2」矩阵画出来，对比 Key padding mask 的五行完全相同、causal mask 的每行可见范围逐步扩大。PAD1 是不是 PAD 与谁在查询无关，所以所有 Query 都禁止读取第 4、5 列；但「猫」是不是未来位置，与当前 Query 是「我」还是「猫」有关。也就是说，padding mask 是样本的 Key 位置属性，causal mask 是 Query-Key 之间的位置关系。两者 OR 后，每行的最终可见范围才会不同。
+
+这也解释两个 `None` 的真实含义：`is_pad[:, None, None, :]` 的 Query 维长度为 1，不是只处理一个 Query，而是在广播时把同一份 PAD 列列表应用到所有 Query 行；`is_pad[:, None, :, None]` 则沿 Key 维广播，选中 PAD Query 的整行。学生在看到行列矩阵后明确表示理解了这个区别。
+
+#### 3. 为什么 causal mask 能在 softmax 前做，而 PAD Query 的行清零却放在 softmax 后？
+
+学生明确知道 causal mask 在 softmax 前发挥作用，因此追问：「这个不能也在 softmax 计算之前算吗？」疑问是为什么不能将 Query mask 与 Key padding mask、causal mask 一起施加到 scores 上。
+
+对照两种情况：普通 softmax([2, 1, −∞]) ≈ [0.7311, 0.2689, 0]，尚有有效 Key 可分配权重；普通 softmax([−∞, −∞, −∞]) 则得到 NaN，因为归一化分母无有效概率质量。若将一整行 score 填 0，反而会得到均匀权重 [1/3, 1/3, 1/3]。真正的矛盾是普通 softmax 要求输出权重和为 1，而丢弃 PAD Query 的目标是整行权重和为 0。
+
+因此教学代码先做 Key/causal score mask，再做 softmax，最后可选地将 PAD Query 的 weights 整行填 0，也可在乘 V 后清零对应的加权输出。并非 Query mask 在原理上只能放在 softmax 后；可在计算前跳过无效 Query，或使用能处理全屏蔽行的安全 softmax。若左侧 padding 与 causal mask 结合产生全屏蔽行，或样本全为 PAD，则还需像上方代码那样避免 NaN，不能单靠事后忽略输出。
+
+#### 4. 完整代码第 8 步是可选的，为什么实际甚至不清零 PAD Query？
+
+最后一个专门追问：「一般来说其实不进行第八步的操作，那为什么就可以不做呢？……Padding 的 Query 其实不处理是为什么？」这与第 3 点不同：已经理解如何在 softmax 后清零，现在要理解为何清零本身可以省略，而不是寻找另一种清零方法。
+
+在单层中，PAD Query 的非零输出只对应它自身的行，不会改变真实 Query 的加权求和。到了下一层，该 PAD 隐状态的确会重新参与 Q/K/V 投影，但其 Key 列再次被 mask，真实 Query 无法读取该位置对应的 V。标准 LayerNorm、FFN 和残差连接均逐 token 处理，故不会额外把 PAD 信息混入真实位置。只要每层均正确屏蔽 PAD Key，最终 loss 忽略无效监督目标，pooling 等下游聚合也排除 PAD（且没有其他未受 mask 约束的跨 token 运算），就不要求 PAD 隐状态本身为零。
+
+本题最终应掌握的判断原则：无效 token 不一定必须是零向量；真正需要保证的是切断它对有效计算结果的影响。Key mask 是为保护真实 Query 的信息聚合；Query 清零是额外清理无效输出。前者是必要的，后者在上述条件下可选。
+
+#### 术语澄清（不是学生的知识性错误）
+
+讨论中学生指出 Value 与 score 的表述容易产生歧义，并确认究竟指哪个张量。记录时明确区分：scores 是缩放后的 QK^T（每个 Query-Key 对一个标量）；weights 是 softmax 后的权重；V 是每个 Key 对应的内容向量。上面的 10、20、999 是为演示独立行计算而使用的一维 V，不是 score。
 
 ### 易错点
 
