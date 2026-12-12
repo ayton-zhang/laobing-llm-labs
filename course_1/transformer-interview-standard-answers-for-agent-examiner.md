@@ -10,12 +10,6 @@
 - 机制类问题（如 mask）结合 Python 代码讲解。
 - 学生说某题结束时，把该题讨论过的疑难点结构化总结进 `transformer-interview-notes.md` 并推送到本仓库。
 
-## 进度（截至 2026-12-12）
-
-- Q1–Q7 已过。Q3 位置编码含 RoPE 内积完整推导，学生已确认彻底看懂；Q4 纠正过「权重缩放自身向量」误解；Q6 数学版没懂、大白话版讲懂，K/V 标签纠正过。
-- Q8 padding mask 进行中：已懂 causal mask（torch.triu diagonal=1 + masked_fill 填 -inf）；padding 在组 batch 时由 tokenizer 添加、attention_mask 广播成整列 True 的机制刚结合代码讲完，待学生确认后收尾。
-- Q9 起未开始。
-
 ---
 
 # Transformer 面试题标准答案（20 题）
