@@ -411,7 +411,69 @@ out = concat @ W_O  # [B,T,512]，与 X 的维度匹配
 
 ## Q10. 大概讲一下 Transformer 的 Encoder 模块？
 
-（待补充）
+### 核心答案
+
+原版 Transformer 的 Encoder 接收 token embedding（乘 √d_model）与 positional encoding 相加后的输入，堆叠 N=6 个结构相同、参数通常独立的 Encoder layer。每层由 Multi-Head Self-Attention（双向注意力，按需要屏蔽 PAD Key，而非使用 causal mask）和 Position-wise Feed-Forward Network（FFN）两个子层组成。原版每个子层采用 Post-LN：先将子层输出与该子层输入做残差相加，再 LayerNorm（训练时残差分支上还有 dropout）。原版 d_model=512、h=8、每头 64 维、d_ff=2048。最终输出 [B,T_src,d_model] 的上下文隐藏状态序列，供 Decoder cross-attention 生成 K/V，不直接做词表投影。
+
+### 细节：Post-LN 残差及 FFN
+
+忽略 dropout，设 X 为当前 Encoder layer 的输入（第一层来自 embedding 与位置编码，后续层来自上一层输出）：
+
+X₁ = LayerNorm(X + MHA(X))
+
+X₂ = LayerNorm(X₁ + FFN(X₁))
+
+三者形状均为 [B,T,d_model]。FFN(x) = ReLU(xW₁+b₁)W₂+b₂，W₁ 为 [512,2048]，W₂ 为 [2048,512]（按行向量约定）。升维、激活、降维均逐 token 执行。同一层的所有位置和样本共享一套 FFN 参数，但不同层通常独立。
+
+```python
+import torch.nn as nn
+
+# 原版 Post-LN Encoder layer 的简化计算（省略 dropout）
+# x: [B, T, 512]，mha 此处表示返回注意力输出的模块
+x1 = norm1(x + mha(x))
+ffn = nn.Sequential(
+    nn.Linear(512, 2048),
+    nn.ReLU(),
+    nn.Linear(2048, 512),
+)
+x2 = norm2(x1 + ffn(x1))
+# nn.Linear 对最后一维处理，所有 token 共享权重且可并行计算。
+# 示例仅展示计算顺序；实际 ffn/norm/mha 在模块初始化时定义，
+# 不在每次 forward 时重新创建。
+```
+
+### 疑难点：本次陪练中的实际理解与纠正
+
+#### 1. Encoder 的最后到底要不要做词表投影？
+
+学生准确描述了输入 embedding 与位置编码、Multi-Head Self-Attention → Add & Norm → FFN → Add & Norm 的顺序，但在最后犹豫：「最后再接一个对于投影的词表。不会接……还是应该还会计算出来一个投影词表吧。」这是 Encoder 与 Decoder 输出功能的混淆，不是对子层顺序的错误。
+
+区分依据：Encoder 的任务是编码源序列，最终得到每个位置的上下文表示 [B,T_src,d_model]；Decoder 的 cross-attention 从这些表示投影出 K 和 V（Q 来自 Decoder）。原版翻译任务中，词表投影位于整个 Decoder 的输出端，形状从 [B,T_tgt,d_model] 变为 [B,T_tgt,vocab_size] 的 logits，随后可得到词表概率。Encoder-only 模型也可以按任务额外接 MLM 等词表预测头，但这是任务头，不是标准 Encoder layer 自带的结构。
+
+#### 2. 为什么还需要 FFN？误将 Self-Attention 理解为纯线性运算
+
+学生的原始逻辑：「self-attention 主要就是矩阵变换嘛，做的全是矩阵变换。那矩阵变换说白了就是线性运算……语言和语义之间的关系肯定不可能只是线性运算，所以又加了一个 FFN，提供一个非线性变换。」正确的部分是 FFN 的非线性激活增强特征表达能力；错误的是认为没有 FFN 的 Self-Attention 关于输入 X 是线性的。
+
+用公式直接检查：Q=XW_Q，K=XW_K，V=XW_V，Attention(X)=softmax(QK^T/√d_k)V。固定权重矩阵的单次线性投影是线性的，但 QK^T 中两个因子都随 X 改变（双线性于 Q、K，关于 X 一般是二次的）；softmax 也是非线性函数，得到的注意力权重又依赖 X。即便对固定注意力权重 A，AV 关于 V 是线性的，也不能推出输入相关的 A(X)V(X) 关于 X 线性。
+
+真正的分工是 Token Mixing 与 Channel Mixing：Self-Attention 通过随输入变化的权重跨 token 聚合上下文；FFN 则在每个位置内部混合特征通道，并通过中间层升维及激活函数进行非线性特征加工。以「我、爱、猫」为例，Attention 让三个位置互相读取信息，FFN 分别加工三个已经融合上下文的向量，不在它们之间直接传递信息。因此不能把两个子层的分工表述成「Attention 负责线性，FFN 负责非线性」。
+
+#### 3. Add & Norm 中第二次残差究竟加的是哪个张量？
+
+追问时学生答对了两个残差连接的来源：第一处是当前层输入 [B,T,d_model] 与 Attention 输出相加；第二处是第一处 Add & Norm 后的表示与 FFN 输出相加。唯一需明确的表述是 X₁ 必须表示第一次残差相加并经过 LayerNorm 之后的结果，而非只相加尚未归一化的结果。第一处的「原始输入」是当前 layer 的输入，不是所有 Encoder layer 都加最初 embedding。用上方两行 Post-LN 公式即可避免歧义。
+
+#### 4. 追问验证：逐 token 计算是否意味着 FFN 为每个 token 分配独立参数？
+
+学生正确回答使用同一套 W₁、W₂，并没有每个位置独立的参数。nn.Linear(512,2048) 和 nn.Linear(2048,512) 均对最后一维执行相同的映射，因此 [B,T,512] → [B,T,2048] → [B,T,512]，各位置独立计算、共享参数。共享的是同一层的映射，不是说不同 token 的输入/输出值相同，也不是说不同 Encoder layer 必须共享参数。此项是已掌握的验证点，不作为学生错误记录。
+
+### 易错点与遗漏考点
+
+- Encoder 输出上下文隐藏状态，不要把原版 Decoder 的词表投影误接在 Encoder 后面。
+- 矩阵乘法不必然意味着整个映射是线性的：两个矩阵同时依赖输入时尤其要注意；Self-Attention 中还有 softmax。
+- 原版 Post-LN 每个子层的残差加的是该子层自己的输入；第二处使用第一次 LayerNorm 后的结果。
+- 初答遗漏了原版 6 层堆叠、独立层参数、512/8/2048 的维度配置，以及 Encoder 双向注意力和 Key padding mask，可作为面试时的补充得分点。
+
+---
 
 ## Q11. 为何在获取输入词向量之后需要对矩阵乘以 embedding size 的开方？意义是什么？
 
