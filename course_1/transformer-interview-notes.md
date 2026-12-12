@@ -214,7 +214,87 @@ Q、K、V 的分工：Q 是「我在找什么」，K 是「我能提供什么、
 
 ## Q8. 在计算 attention score 的时候如何对 padding 做 mask 操作？
 
-（待补充）
+### 核心答案
+
+Batch 中不同长度的序列通常需要 padding 至统一长度。tokenizer 通常返回 attention_mask，形状为 (B, T)，其中 1 表示真实 token，0 表示 PAD。注意力计算时，必须防止真实 Query 将权重分配给 PAD Key，否则 PAD 对应的 V 会参与加权聚合，同时占用 softmax 的概率质量。
+
+设 self-attention 的 scores = QK^T / √d_k，形状为 (B, H, T, T)，倒数第二维为 Query 位置（行），最后一维为 Key 位置（列）。先构造 is_pad = (attention_mask == 0)，True 表示需屏蔽，再扩展为 (B, 1, 1, T)，广播至所有 head 和 Query。softmax 前，将 PAD Key 对应的 scores 整列填为 −∞；沿最后一维做 softmax 后，在存在有效 Key 的行中，PAD Key 权重为 0。注意不能仅将被屏蔽的 scores 填成 0，因为 exp(0)=1，仍会分到权重。最终注意力输出为 weights @ V。
+
+Encoder 的自注意力使用源序列的 Key padding mask；Decoder 的自注意力同时使用目标序列的 Key padding mask 和 causal mask，后者屏蔽主对角线上方的未来位置；cross-attention 则根据 Encoder 源序列的 PAD 位置屏蔽 Key，Query 和 Key 的长度可以不同。
+
+### 细节：矩阵示例与 PyTorch 实现
+
+以右侧 padding 的序列 [我, 爱, 猫, PAD1, PAD2] 为例，以下矩阵中 1 表示屏蔽，0 表示允许，行表示 Query、列表示 Key。
+
+```text
+Key padding mask          Causal mask               合并后的 mask（OR）
+0 0 0 1 1                 0 1 1 1 1                 0 1 1 1 1
+0 0 0 1 1                 0 0 1 1 1                 0 0 1 1 1
+0 0 0 1 1                 0 0 0 1 1                 0 0 0 1 1
+0 0 0 1 1                 0 0 0 0 1                 0 0 0 1 1
+0 0 0 1 1                 0 0 0 0 0                 0 0 0 1 1
+```
+
+Key padding mask 屏蔽 PAD 所在的整列：同一个样本中的所有 Query 都不能读取相同的 PAD Key。Causal mask 才是随 Query 行的位置变化的：第 i 个 Query 只能看到不晚于自身的位置。
+
+```python
+import torch
+
+# 右侧 padding 的教学示例；Q/K/V 已经完成多头投影。
+# Q, K: [B, H, T, d_k]；V: [B, H, T, d_v]
+attention_mask = torch.tensor([[1, 1, 1, 0, 0]], device=Q.device)
+T = Q.shape[-2]
+scores = Q @ K.transpose(-2, -1) / (Q.shape[-1] ** 0.5)
+# scores: [B, H, T, T]，行是 Query，列是 Key
+
+is_pad = attention_mask == 0  # [B, T]，True 表示 PAD
+key_mask = is_pad[:, None, None, :]  # [B, 1, 1, T]
+
+# Decoder causal mask：屏蔽上三角，不包含主对角线。
+# 若为 Encoder 双向自注意力，则只使用 key_mask。
+causal_mask = torch.ones(T, T, dtype=torch.bool, device=Q.device).triu(1)
+causal_mask = causal_mask[None, None, :, :]  # [1, 1, T, T]
+combined_mask = key_mask | causal_mask  # [B, 1, T, T]
+
+# softmax 前屏蔽 scores；mask 自动广播至所有 head。
+masked_scores = scores.masked_fill(combined_mask, float('-inf'))
+
+# 示例中的右侧 PAD 且存在真实 token，各行都有有效 Key。
+# 通用实现额外处理全屏蔽行（如左侧 PAD + causal mask）：
+# 先为全屏蔽行临时提供有限分数，避免普通 softmax 产生 NaN；
+# softmax 后把这些行恢复为全零权重。
+all_masked = combined_mask.all(dim=-1, keepdim=True)
+safe_scores = masked_scores.masked_fill(all_masked, 0.0)
+weights = torch.softmax(safe_scores, dim=-1)
+weights = weights.masked_fill(all_masked, 0.0)
+
+# 可选：清零 PAD Query 对应的整行权重。
+# 通常可以省略，只要后续各层和下游均正确处理 PAD。
+query_mask = is_pad[:, None, :, None]  # [B, 1, T, 1]
+# weights = weights.masked_fill(query_mask, 0.0)
+
+out = weights @ V  # [B, H, T, d_v]
+```
+
+例如 softmax 后的最后两行可以是 [0.3333, 0.3333, 0.3333, 0, 0] 和 [0.6652, 0.0900, 0.2447, 0, 0]。这说明 PAD Query 自己还可能读取真实 token，但 PAD Key 已经没有任何权重。若选择 Query 行清零，则这两行都变成 [0, 0, 0, 0, 0]，乘 V 后的本次注意力加权输出为零（不代表经过输出投影、残差等后整个 token 隐状态必为零）。
+
+### 疑难点
+
+- 为什么只 mask 最后一维（Key），不同时 mask 倒数第二维（Query）？讨论中最主要的疑问：PAD token 在 Q/K/V 中都是无效位置，为何标准 padding mask 只屏蔽列？原因是每个 Query 行的 softmax 和 V 加权求和独立进行。PAD Key 会污染其他真实 Query 的输出，必须屏蔽；PAD Query 只生成自身的无效输出，不会改变同层真实 Query 的结果。因此屏蔽 Key 是保证有效信息聚合所需的，清零 PAD Query 通常是可选的。
+- 为什么整列屏蔽，而不是每个 Query 单独选择哪些 PAD Key？PAD 是该样本 token 位置的属性，不随 Query 改变，因此所有 Query 共用同一组 PAD 列。Causal mask 才是依照 Query 位置变化；两者合并时使用 OR（True 表示禁止）。本次通过「我、爱、猫、PAD1、PAD2」的矩阵对照消除了这一混淆。
+- 为什么 Query 行清零可以放在 softmax 后？直接把一整行 score 填为 −∞，普通 softmax 会产生 NaN（没有有效归一化分母）；若全填 0，则 softmax 得到均匀分布而非全零。可在 softmax 后对 PAD Query 行权重清零，或在乘 V 后清零对应输出；也可以采用支持全屏蔽行的安全 softmax 或直接跳过无效 Query 的计算。对于左侧 padding 与 causal mask 组合、全 PAD 样本等，要特别处理全屏蔽行，而不是先制造 NaN 再寄希望于输出清零。
+- 不清零 PAD Query 的输出，为什么下一层仍不受污染？PAD 的非零隐状态会进入下一层，但下一层再次屏蔽对应 PAD Key，真实 Query 仍不会读取 PAD 的 V。标准 Transformer 的 LayerNorm、FFN、残差连接等均逐 token 操作，不会将 PAD 隐状态混入真实位置。前提是每层正确应用 mask，损失忽略无效监督目标，pooling 等下游操作也排除 PAD；存在其他跨 token 聚合操作时需另外处理。
+- 区分 scores、weights 和 V：scores 是缩放后的 QK^T（每个 Query-Key 对一个标量），weights 是 softmax 后的注意力权重，V 是每个 Key 位置所对应的内容向量，不是 score。讨论中曾对 Value 的术语产生疑问，需保持三者命名清晰。
+
+### 易错点
+
+- 把 padding mask 施加在 Query 维度而遗漏 Key 维度，或认为标准 padding mask 会自动清零 PAD Query 输出。
+- 把 causal mask 的方向说反：保留下三角及对角线，屏蔽不含主对角线的上三角。
+- 把 score 填为 0 误认为 attention weight 会变为 0；把普通 softmax 的全 −∞ 行误认为全零行。
+- 混淆布尔 mask 的约定：本例 tokenizer 1=有效，而 masked_fill 的 True=屏蔽。不同 API 的布尔 mask 语义可能相反（如 PyTorch scaled_dot_product_attention 的布尔 attn_mask 为 True=允许参与注意力），需按接口核对。
+- 认为只要 mask 过一次就足够；后续层仍需防止有效 Query 读取 PAD Key。Attention mask 也不能替代 loss mask 或 pooling mask。
+
+---
 
 ## Q9. 为什么在进行多头注意力的时候需要对每个 head 进行降维？
 
