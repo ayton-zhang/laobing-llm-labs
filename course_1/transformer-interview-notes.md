@@ -997,7 +997,65 @@ Decoder 能否并行需要区分训练与推理：
 
 ## Q19. Transformer 训练的时候学习率是如何设定的？Dropout 是如何设定的，位置在哪里？
 
-（待补充）
+### 核心答案
+
+原版 Transformer 使用 Adam（β1=0.9、β2=0.98、ε=10^-9）和动态学习率调度，而不是固定学习率。设 t 为优化器更新步数（t≥1），w 为 warmup 步数：
+
+$
+\eta(t)=d_{\mathrm{model}}^{-1/2}\min(t^{-1/2},t w^{-3/2}).
+$
+
+原论文 w=4000。前 w 步线性增大学习率，之后按 t 的平方根倒数衰减；两段在 t=w 相交，峰值为 1/sqrt(d_model*w)。当 d_model=512 时，峰值约为 0.000699。Warmup 有助于缓解初始化阶段参数和优化器统计尚不稳定的问题，尤其是原版 Post-LN 结构的训练稳定性；衰减则逐步减小更新幅度，利于后期收敛。具体线性、反平方根曲线是调度设计选择，不是所有 Transformer 必须遵循的数学规律；现代实践也常用 warmup + cosine decay。
+
+原论文 Transformer Base 的 dropout 概率 p=0.1，明确规定在 embedding 与 positional encoding 相加之后，以及每个 Attention/FFN 子层输出与残差输入相加之前进行 Dropout。经典 Harvard Annotated Transformer 代码还在 Attention 的 softmax 权重及 FFN 中间激活之后使用 Dropout。区分论文明确记载与具体代码实现；不同模型和训练配置的 dropout 位置、概率可以不同。
+
+现代 PyTorch 等框架采用 inverted dropout。训练时对每个元素按保留概率 1-p 采样掩码 m（0 或 1），令 y=m*x/(1-p)，其中 0≤p<1；推理时关闭随机丢弃和缩放，直接输出 x。其目的是在给定输入 x 的条件下保持输出期望 E[y|x]=x，同时通过随机扰动发挥正则化作用。
+
+### 本次陪练中的实际答题与补充
+
+#### 1. 学习率：从固定值的误解到动态调度
+
+学生初答认为原论文采用固定的默认学习率，这一点错误。结合学习率曲线和分段公式，解释了 warmup 阶段从较小值线性升至峰值，之后按 1/sqrt(t) 衰减。学生随后表示已理解先小后大再逐渐降低的过程，但追问为什么要采用这两种具体曲线、这道题需要掌握多深。
+
+将 min 公式拆成两个阶段：t≤w 时选择 t*w^(-3/2)，t>w 时选择 t^(-1/2)，两部分均乘 d_model^(-1/2)。重点理解训练初期为何不宜直接采用较大学习率、后期为何逐步缩小更新幅度，以及具体函数形式是经验性调度选择，并非只能如此。原题得分点为 warmup + decay、线性增长与反平方根衰减、训练稳定性的原因；4000 步及原式建议熟悉，Adam 参数不必死背。本轮没有让学生独立重推整个 schedule，不能视为已完成公式默写测试。
+
+#### 2. Dropout 的作用和位置
+
+学生初答正确指出 Dropout 是为了防止过拟合，并猜到 FFN 内部以及 Attention 输出附近可使用 Dropout；但没有准确列出原论文的 embedding + positional encoding 之后、各子层输出与 residual 相加之前的位置。补充了 Attention 权重上的 dropout（softmax 之后）与 FFN 中间激活后的 dropout，说明它们在 Harvard 经典实现中存在，不应一概描述为所有 Transformer 的固定要求。
+
+#### 3. 为什么 inverted dropout 要除以 1-p？
+
+课堂追问后，学生明确表示没有理解原先的期望计算和缩放公式。因此先不直接给通式，而回到具体随机结果的频率平均。
+
+固定输入 x=9，丢弃概率 p=0.1。不缩放时，90% 的概率输出 9，10% 的概率输出 0。假设独立重复执行 100 次，约有 90 次输出 9，10 次输出 0（并非每次重复实验都恰好如此），则平均输出约为：
+
+(90×9 + 10×0)/100 = 0.9×9 + 0.1×0 = 8.1。
+
+这就是离散随机变量期望为各可能结果乘以对应概率再求和的直观解释。它说明随机置零后，若不缩放，平均数值会减小。为了把平均输出恢复为原来的 9，需要让保留时的数值变成 10，因为 0.9×10+0.1×0=9。课堂用可调保留值的示意图帮助学生理解。
+
+学生表示基本理解后，再推广到一般公式：设保留时的值为 a，为使期望不变，要求
+
+$
+(1-p)a+p\cdot0=x
+\quad\Longrightarrow\quad
+a=\frac{x}{1-p}.
+$
+
+因此 y=m*x/(1-p) 的缩放因子来自保持期望不变的目标，而不是随意选择。
+
+最后用新例子验证：x=8、p=0.5。学生独立正确回答保留时的数值为 16，数学期望仍为 8。验证 E[y|x=8]=0.5×16+0.5×0=8。强调严格不变的是条件期望，而非每次随机输出；也不意味着整个非线性网络的输出期望必然不变。采用 inverted dropout 后，推理阶段直接关闭 Dropout，无需再乘保留概率。
+
+### 易错点
+
+- 原版 Transformer 使用动态学习率调度，而不是固定学习率。
+- Warmup 指的是学习率由小到大预热，不是从较大学习率直接衰减；原版采用 4000 步线性 warmup，随后反平方根衰减。
+- 记清 Dropout 的具体位置，区分原论文的明确规定、经典代码实现和现代模型的其他配置。
+- Dropout 概率 p 指丢弃概率，缩放时应除以保留概率 1-p，而不是 p。
+- Inverted Dropout 保持给定输入的条件期望，不保持每次实际输出；eval 阶段无需额外缩放。
+
+参考：[Attention Is All You Need](https://arxiv.org/abs/1706.03762) §5.3、§5.4；[Harvard Annotated Transformer](https://nlp.seas.harvard.edu/annotated-transformer/)；[PyTorch Dropout](https://docs.pytorch.org/docs/stable/generated/torch.nn.Dropout.html)。
+
+---
 
 ## Q20. 为什么使用 KV cache？
 
