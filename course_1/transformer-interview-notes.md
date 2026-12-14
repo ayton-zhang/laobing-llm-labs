@@ -830,7 +830,64 @@ $
 
 ## Q16. Encoder 端和 Decoder 端是如何进行交互的？
 
-（待补充）
+### 核心答案
+
+原版 Encoder-Decoder Transformer 通过 Decoder 中的 Encoder-Decoder Attention（Cross-Attention）实现交互。Encoder 最后一层输出源序列的上下文隐藏表示 H_enc；每个 Decoder 层中的 Cross-Attention 使用本层自身的投影参数，由 Encoder 最终隐藏表示生成 K、V，由 Decoder 当前子层输入生成 Q。
+
+$
+Q=H_{\mathrm{dec}}W_Q,\qquad K=H_{\mathrm{enc}}W_K,\qquad V=H_{\mathrm{enc}}W_V.
+$
+
+$
+O=\operatorname{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}+M\right)V.
+$
+
+其中 M 为可选的源序列 Padding Mask，softmax 沿 Key 位置执行。在通常的翻译任务中，Cross-Attention 不对源序列使用目标序列的 causal mask；每个目标位置可以查询全部有效源 token。Decoder 自身的 Masked Self-Attention 与 Cross-Attention 是两个不同的子层，前者的 Q、K、V 都来自 Decoder，并用 causal mask 防止查看未来目标位置。
+
+### 疑难点：本次陪练中的实际答题与纠正
+
+#### 1. 交互模块名称和 K、V 的准确来源
+
+学生初答抓住了关键：Decoder 使用自己的 Q 查询 Encoder 提供的 K、V，根据注意力权重对 V 加权，并认为 Encoder 与 Decoder 主要通过这一机制交互。但误将负责交互的模块称为 Masked Multi-Head Attention。实际应为 Cross-Attention；Masked Self-Attention 处理 Decoder 内部的目标序列关系。
+
+同时，Encoder 并不是把其内部 Self-Attention 中的 K、V 直接送给 Decoder。它提供的是最终上下文隐藏表示 H_enc，每个 Decoder 层的 Cross-Attention 使用该层自己的 W_K、W_V 对 H_enc 进行投影。Q 来自该 Cross-Attention 的 Decoder 侧输入。在原版结构中，这个输入是 Masked Self-Attention 经残差与归一化后的结果。
+
+#### 2. Cross-Attention 的 Score 为什么不一定是方阵？
+
+课堂追问设定 B=1、Encoder 序列长度 10、Decoder 输入长度 6、8 个 Head，每头 d_k=d_v=64，因此 d_model=512。学生先认为 Encoder 和 Decoder 的序列长度应一致，随后把 Q 理解为单个生成 token，把 K、V 理解为 Decoder 已有的 6 个 token，最后因误以为 Attention Score 必须为方阵而倾向于 10×10。
+
+这混淆了 Cross-Attention 与 Decoder Self-Attention，以及完整序列计算与逐 token 缓存解码。Cross-Attention 的 Q 长度取决于目标侧输入，K、V 长度取决于源侧输入，两者无需相同。矩阵相乘只要求内部特征维度相容，并不要求结果为方阵。
+
+| 单头张量 | 完整 Decoder 序列计算 | 使用 KV Cache 的单 token 解码 |
+| --- | --- | --- |
+| Q | [1,6,64] | [1,1,64] |
+| K | [1,10,64] | [1,10,64] |
+| V | [1,10,64] | [1,10,64] |
+| K^T（最后两维转置） | [1,64,10] | [1,64,10] |
+| Score / Attention weights | [1,6,10] | [1,1,10] |
+| Head output | [1,6,64] | [1,1,64] |
+
+完整序列下，6 个目标 Query 分别查询 10 个源 Key，故 QK^T 为 6×10。逐 token 缓存解码时，当前 Q 可仅有一个位置，但 Cross-Attention 的 K、V 仍对应 10 个源 token；Decoder 自注意力的 K、V 才随目标前缀增长。源侧 Cross-Attention 的 K、V 在同一次生成中通常可以预计算并缓存，但各 Decoder 层的投影参数不同，缓存应按层区分。64 是单头特征维度，不是 d_model。
+
+#### 3. 为什么输出 token 数由 Decoder 决定？
+
+学生在纠正前面的维度混淆后，独立正确推导出 A:[1,6,10] 与 V:[1,10,64] 相乘，10 这一源序列维度被求和消去，得到 O:[1,6,64]。并主动纠正了最后一维为单头维度而不是 d_model。
+
+$
+o_i=\sum_{j=1}^{10}a_{ij}v_j,\qquad i=1,\ldots,6.
+$
+
+每个目标 Query 对全部源 Value 执行一次加权聚合，因此 Attention 输出序列长度由 Q 决定，单头输出特征维度由 V 决定。多头情况下，标准布局下的输出为 [B,h,T_dec,d_v]，转置并拼接各头后得到 [B,T_dec,h*d_v]，再经 W_O 投影回 d_model。本例形状依次是 [1,8,6,64]、[1,6,512]、[1,6,512]。该多头拼接步骤此前已多次练习，学生要求跳过重复确认，因此只保留参考结果，不将其记为本次新验证的答题表现。
+
+### 易错点
+
+- Encoder 与 Decoder 的交互模块是 Cross-Attention，而非 Masked Self-Attention。
+- Encoder 输出最终隐藏表示，不是直接复用 Encoder 内部自注意力的 K、V。
+- Cross-Attention 的源序列和目标序列长度可以不同，Score 不必为方阵。
+- 区分完整目标序列计算、逐 token 缓存解码，以及 Decoder Self-Attention 和 Cross-Attention 的 K、V 来源。
+- 输出序列长度由 Q 决定，单头输出特征维度由 V 决定。
+
+---
 
 ## Q17. Decoder 阶段的多头自注意力和 Encoder 的多头自注意力有什么区别？（为什么 Decoder 自注意力需要进行 sequence mask）
 
