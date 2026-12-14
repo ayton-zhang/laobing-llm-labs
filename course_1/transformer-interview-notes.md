@@ -727,7 +727,106 @@ epsilon 用于数值稳定性；gamma、beta 是逐特征的可训练参数，�
 
 ## Q15. 简单描述一下 Transformer 中的前馈神经网络？使用了什么激活函数？相关优缺点？
 
-（待补充）
+### 核心答案
+
+Transformer 的前馈神经网络（Position-wise Feed-Forward Network, FFN）对每个 token 的隐藏表示独立执行相同的非线性特征变换。Attention 主要负责跨 token 的信息交互，FFN 主要负责 token 内部的特征融合与非线性变换。原版 Transformer 的 FFN 包含两个带偏置的线性层和一个 ReLU 激活函数：
+
+$
+\operatorname{FFN}(x)=\operatorname{ReLU}(xW_1+b_1)W_2+b_2.
+$
+
+设输入形状为 [B,T,D]，中间隐藏维度为 H，则 W1 的形状为 [D,H]，W2 为 [H,D]。原版 base Transformer 中 D=512，H=2048，即先升维、激活、再降维。各 token 共享同一套 FFN 参数，同一 FFN 内不会沿 token 轴混合信息。不同 Transformer 层通常具有各自的 FFN 参数。
+
+### 疑难点：本次陪练中的实际答题与纠正
+
+#### 1. FFN 处理的对象与 ReLU 的值域
+
+学生初答正确指出 FFN 对 Attention 输出进一步执行非线性变换，并准确记得原论文使用 ReLU。初答的「单个 token 之间」表述容易被理解为跨 token 的关系；学生随后澄清其原意是单个 token 内部不同特征之间的非线性变化，因此概念本身正确。
+
+学生将 ReLU 的输出范围误记为 0 到 1，这是与 Sigmoid 混淆。ReLU(x)=max(0,x)，负数归零，正数保持原值，值域为 [0,+∞)，正区间导数为 1，负区间为 0；Sigmoid(x)=1/(1+exp(-x))，有限输入的值域为 (0,1)，其导数为 sigmoid(x)(1-sigmoid(x))，两端饱和时梯度很小。例如输入 5 时，ReLU 输出 5，Sigmoid 约为 0.9933。
+
+#### 2. 为什么两个线性层之间需要激活函数？
+
+学生认为去掉 ReLU 后只能等比例放大或缩小，特征相对比例不会变。其关于失去非线性能力的方向正确，但一般线性变换不只进行统一缩放：可以混合特征、改变方向及特征间比例，带偏置时还可平移。
+
+真正的问题在于两个仿射变换可合并：
+
+$
+y=(xW_1+b_1)W_2+b_2=x(W_1W_2)+(b_1W_2+b_2)=xW'+b'.
+$
+
+即使升到 H=2048 再降到 D=512，去掉激活仍不能增加该子层的非线性表达能力。引入 ReLU 等非线性激活后通常无法如此合并，网络可以学习复杂的非线性映射。这里讨论的是 FFN 本身，而不是说去掉 FFN 激活后的整个 Transformer 会变成线性网络；Attention 本身仍具有非线性。
+
+### 常见激活函数及优缺点
+
+| 函数 | 定义与性质 | 优点 | 局限 |
+| --- | --- | --- | --- |
+| ReLU | max(0,x) | 简单高效，正区间梯度恒为 1 | 负区间梯度为零，可能出现 dying ReLU |
+| Sigmoid | σ(x)=1/(1+exp(-x)) | 平滑，输出在 (0,1) 内 | 两端饱和、梯度小，不常作为现代 Transformer FFN 的主激活 |
+| GELU | xΦ(x)，Φ 为标准正态分布 CDF | 平滑，允许部分负值通过 | 相比 ReLU 计算更复杂 |
+| SiLU / Swish（β=1） | xσ(x) | 平滑，保留部分负值，输入决定衰减程度 | 相比 ReLU 计算更复杂，负区间仍可能有很小梯度，且非单调 |
+
+原版 Transformer 使用 ReLU，BERT、GPT-2 使用 GELU。现代大模型常采用门控前馈网络，例如 LLaMA、Qwen3 的 SwiGLU，Gemma / Gemma 2 的 GeGLU。并非所有现代模型都采用 SwiGLU，也不应把它仅仅描述成一种激活函数。
+
+### 扩展：现代 Transformer 的 SwiGLU FFN
+
+学生主动要求深入理解 LLaMA 的 FFN 结构，认为仅记忆名称和优缺点不足以应对面试。因此本题额外学习了 SiLU、门控交互及参数量设计。
+
+#### 3. SiLU 与 SwiGLU 的区别
+
+SiLU 是单输入激活函数：
+
+$
+\operatorname{SiLU}(z)=z\sigma(z).
+$
+
+例如 z=-2,0,2 时，SiLU 分别约为 -0.238,0,1.762。它不是将输出限制在 [0,1]，而是用 sigmoid(z) 调节 z 本身。相比 ReLU，负区间不再整体归零，曲线平滑。但不能保证处处梯度非零或完全避免梯度消失。
+
+SwiGLU 是具有两个并行升维投影和一个降维投影的门控 FFN。省略偏置：
+
+$
+u=xW_u,\qquad g=\operatorname{SiLU}(xW_g),\qquad h=g\odot u,\qquad y=hW_d.
+$
+
+Gate Projection 与 Up Projection 的矩阵形状均为 [D,H]，Down Projection 为 [H,D]；两个并行分支的输出为 [B,T,H]，逐元素相乘后仍为 [B,T,H]，最后恢复为 [B,T,D]。注意 Hadamard product 是对应元素相乘，不是矩阵乘法。
+
+课堂例子：Up 分支 u=[5,5,5]，Gate 分支激活前为 [-2,0,2]，SiLU 后约为 [-0.238,0,1.762]，逐元素相乘后 h≈[-1.19,0,8.81]。即使 Up 分支的三个特征值相同，Gate 分支也能按当前输入分别抑制、置零、放大或改变符号。SwiGLU 的门控值不局限于 0 到 1，不应把它理解为概率或单纯的开关。
+
+#### 4. 删除 Up Projection 后究竟失去了什么？
+
+追问只保留 y=SiLU(xW_g)W_d 时，与 SwiGLU 有何区别。学生准确回答：它基本上变成了普通两层 FFN，仅将 ReLU 换为 SiLU，失去了显式的门控乘法结构。学生还正确指出 Gate 分支产生可放大或缩小特征的系数。需精确说明这些系数作用于 Up Projection 生成的特征，而不是直接作用于原始输入 x。
+
+核心区别在于两个独立学习、同时依赖当前输入的投影分支之间的逐元素乘法交互。普通 SiLU FFN 仍有非线性表达能力，但没有这条独立的乘法门控分支。GLU 变体的优势有实验支持，不代表数学上保证所有任务都优于传统 FFN。
+
+#### 5. 为什么 SwiGLU 的隐藏维度常取普通 FFN 的 2/3？
+
+普通 FFN（忽略偏置）的权重参数量为 P=2DH；SwiGLU 的权重参数量为 P'=3DH'。为了保持相近参数预算：
+
+$
+3DH'=2DH\quad\Rightarrow\quad H'=\frac23H.
+$
+
+若普通 FFN 的 H=4D，则 SwiGLU 的 H'=(8/3)D。实际模型还可根据配置、计算效率及硬件对齐要求调整和取整，并不一定严格使用这个比例。
+
+课堂计算题：D=768，普通 FFN 的 H=3072，保持权重参数量相同，则 SwiGLU 的 H'=3072×2/3=2048。学生正确给出计算结果及 2/3 比例，但起初将 2 和 3 说成隐藏层数。准确说法是普通 FFN 有两个权重矩阵，SwiGLU 有三个权重矩阵（Gate、Up、Down），其中两个升维投影并行，而非三个串联隐藏层。两种结构均有 4,718,592 个权重参数（忽略偏置）。
+
+### 易错点与复习提示
+
+- FFN 的 token 内特征交互不等于跨 token 信息交换。
+- ReLU 的正值无上界；(0,1) 是 Sigmoid 的值域。
+- 线性变换不仅是等比例缩放；无激活的连续仿射层可以合并。
+- SiLU 是激活函数，SwiGLU 是使用 SiLU 的双分支门控结构。
+- 门控作用于 Up Projection 的输出，系数可为负，也可大于 1。
+- 2/3 比例来源于匹配权重参数量，不是隐藏层数量，也不是所有模型的强制配置。
+
+### 延伸阅读
+
+- 原版 Transformer: https://arxiv.org/abs/1706.03762
+- GLU Variants Improve Transformer: https://arxiv.org/abs/2002.05202
+- LLaMA 原论文: https://arxiv.org/abs/2302.13971
+- LLaMA 官方实现: https://github.com/meta-llama/llama/blob/main/llama/model.py
+
+---
 
 ## Q16. Encoder 端和 Decoder 端是如何进行交互的？
 
