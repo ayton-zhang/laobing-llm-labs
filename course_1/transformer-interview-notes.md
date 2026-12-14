@@ -566,7 +566,100 @@ x = x + positional_encoding
 
 ## Q13. 为什么 Transformer 块使用 LayerNorm 而不是 BatchNorm？LayerNorm 在 Transformer 的位置是哪里？
 
-（待补充）
+### 核心答案
+
+Transformer 通常对每个 token 的隐藏特征维度独立进行 LayerNorm（LN），不依赖其他序列或 token 的统计量。相比通常沿 batch 和时间维度计算每个通道统计量的 BatchNorm（BN），LN 不受其他位置的 Padding 值干扰，不依赖 batch size，训练与推理的归一化规则一致。标准 BN 则在训练时使用当前 batch 的统计量，推理时通常使用累积的 running mean / running variance。
+
+原版 Transformer 采用 Post-LN，即每个 Attention 或 FFN 子层先计算、再残差相加、最后归一化。现代深层 Transformer 常采用 Pre-LN 或类似的 Pre-Norm 结构，使残差路径不必经过归一化层，有助于梯度传播和训练稳定性。
+
+### 归一化维度与计算
+
+设输入 X 的形状为 [B,T,D]，其中 D=d_model。Transformer 的 LN 对固定的样本 b 和 token 位置 t，沿 D 个特征计算：
+
+$
+\mu_{bt}=\frac1D\sum_{j=1}^D X_{btj},\qquad
+v_{bt}=\frac1D\sum_{j=1}^D(X_{btj}-\mu_{bt})^2
+$
+
+$
+Y_{btj}=\gamma_j\frac{X_{btj}-\mu_{bt}}{\sqrt{v_{bt}+\epsilon}}+\beta_j.
+$
+
+常见的序列 BN（例如 PyTorch BatchNorm1d 接收 [B,D,T]）对固定特征 j，沿 B、T 计算：
+
+$
+\mu_j=\frac1{BT}\sum_{b=1}^B\sum_{t=1}^T X_{btj},\qquad
+v_j=\frac1{BT}\sum_{b=1}^B\sum_{t=1}^T(X_{btj}-\mu_j)^2.
+$
+
+两者均可有逐特征的可学习仿射参数 gamma、beta，且输出形状不变。
+
+~~~python
+# X.shape = [B, T, D]
+ln = nn.LayerNorm(D)
+out_ln = ln(X)
+
+bn = nn.BatchNorm1d(D)
+out_bn = bn(X.transpose(1, 2)).transpose(1, 2)
+~~~
+
+### 疑难点：本次陪练中的实际答题与纠正
+
+#### 1. 不同有效序列长度为什么是 BN 的问题？
+
+学生初答指出同一 batch 中的有效 token 数不一致，即使 Padding 后形状相同，真实长度仍然不同。这一观察是正确的。初答进一步认为 BN 要求样本长度相同，因此只能用 LN，这一因果关系不准确：Padding 后的张量形状已经满足 BN 的计算要求，实际问题是普通 BN 不会自动排除无效位置，它们可能参与均值和方差计算，从而影响真实 token 的归一化。Masked BN 可以排除 Padding，因此不能说 BN 无法用于变长序列。LN 即使处理 PAD 位置，也不会让该位置的归一化统计量影响其他 token。
+
+学生初答说 LN 在一条样本之内归一化，随后澄清其原意确实是对单个 token 的 d_model 个特征归一化，而不是整条序列；这一理解是正确的。初答遗漏的另一理由是 LN 不依赖 batch 统计量，训练、推理的计算规则一致；标准 BN 的训练和推理规则通常不同。
+
+#### 2. 每组统计量与整个张量的统计量组数不要混淆
+
+在 [32,100,512] 的例子中，学生正确识别 32 为 batch size，100 为每条序列的 token 位置数，512 为 d_model，并正确说明 LN 沿最后一维计算。追问整个张量需要多少组均值和方差时，学生回答「一组」，需要明确这是单个 token 的组数，而非整个张量的组数。
+
+| 方法 | 每组参与统计的数值 | 均值、方差的组数 |
+| --- | ---: | ---: |
+| LayerNorm | 512 | 32×100=3200 |
+| BatchNorm1d（沿 B,T） | 32×100=3200 | 512 |
+
+可以将输入概念上展平为 [3200,512] 的矩阵：LN 横向逐行归一化，BN 纵向逐列归一化。学生也正确回忆出此处 BN 沿 batch 和 sequence 两维计算。
+
+#### 3. LayerNorm 的位置：原版 Post-LN 回答正确
+
+学生准确说出 Attention 后先 Add（残差连接），再 LayerNorm；FFN 也相同。这就是原版 Post-LN，位置部分回答完整。补充 Pre-LN：先对当前子层输入进行 LN，再通过 Attention / FFN，最后将结果与未归一化的原始子层输入相加。
+
+#### 4. 利用 Q12 的梯度推导理解 Pre-LN 的优势
+
+学生主动观察到 Post-LN 中 x+F(x) 整体经过非线性的 LN，所以求导时不再有未经 LN 的直接恒等路径；而 Pre-LN 中外部 x 的导数直接是单位矩阵。这个推理正确。需精确区分：Pre-LN 的整个 Jacobian 并非 I，而是包含独立的 I 项。
+
+忽略 dropout，采用列向量 Jacobian 约定：
+
+Post-LN：
+
+$
+y=\operatorname{LN}(x+F(x)),\qquad
+J_{y,x}=J_{\operatorname{LN}}(I+J_F)
+$
+
+其中 J_LN 在 x+F(x) 处求值，J_F 在 x 处求值。展开后，原来的恒等路径也需要乘 J_LN。
+
+Pre-LN：
+
+$
+y=x+F(\operatorname{LN}(x)),\qquad
+J_{y,x}=I+J_FJ_{\operatorname{LN}}
+$
+
+其中 J_LN 在 x 处求值，J_F 在 LN(x) 处求值。外部残差分支的 I 被直接保留，因此梯度无需经过 LN 或子层 Jacobian 便有直接传播路径。反向传播时用相应 Jacobian 的转置乘上游列梯度。这通常有利于深层网络训练稳定性，但不能保证完全避免梯度消失、爆炸或抵消。学生已掌握该区别，能将 Q12 的残差梯度知识迁移到 Q13。
+
+### 易错点与补充
+
+- 不要说 BN 数学上无法处理 Padding 后的变长序列；问题在普通 BN 的统计范围。
+- Transformer 的 LN 是逐 token、沿隐藏特征维度归一化，而不是对整条序列所有数值共同归一化。
+- LN 的统计量不依赖其他 token，并不意味着其输入表示本身没有上下文信息。
+- 标准 BN 若沿时间维统计，在自回归训练中还可能引入未来位置的信息；这是额外的适用性问题，并非本次学生主动答出的考点。
+- 原版是 Post-LN；现代架构常用 Pre-Norm，但不代表所有 Transformer 都使用 Pre-LN。
+- Pre-LN 的总 Jacobian 包含 I，而非等于 I。
+
+---
 
 ## Q14. 简答讲一下 BatchNorm 技术，以及它的优缺点。
 
