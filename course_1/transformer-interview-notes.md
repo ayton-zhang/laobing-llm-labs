@@ -891,7 +891,59 @@ $
 
 ## Q17. Decoder 阶段的多头自注意力和 Encoder 的多头自注意力有什么区别？（为什么 Decoder 自注意力需要进行 sequence mask）
 
-（待补充）
+### 核心答案
+
+原版 Transformer 的 Encoder Self-Attention 为双向自注意力，每个有效源 token 可以关注同一序列中前后所有有效 token；Decoder Self-Attention 为因果自注意力（Masked Multi-Head Self-Attention），每个目标输入位置只能关注自己及其之前的有效 token，以防止预测时利用未来目标信息，满足自回归建模要求。两者的 Q、K、V 都来自各自子层的输入，而 Decoder 中另一个独立的 Cross-Attention 子层的 Q 来自 Decoder，K、V 则由 Encoder 输出投影得到。
+
+设完整序列长度为 T，单头的原始 Score 为 [T,T]，行索引 i 对应 Query，列索引 j 对应 Key。因果掩码为：
+
+$
+M_{ij}=\begin{cases}0,&j\le i\\-\infty,&j>i.\end{cases}
+$
+
+$
+A=\operatorname{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}+M\right).
+$
+
+沿 Key 维度计算 softmax 后，严格上三角的权重为 0，对角线及其下方允许参与注意力。不是把 softmax 前的未来位置直接设为 0，因为 exp(0)=1，仍会分配权重。若存在 Padding，还需结合 Padding Mask；Encoder 通常不需要 causal mask，但仍可能需要 Padding Mask。使用 KV Cache 的单步解码中 Q、K 的序列长度可能不同，此时 Score 不必为方阵。
+
+### 疑难点：本次陪练中的实际答题与纠正
+
+#### 1. Causal Mask 的方向与目的：初答基本正确
+
+学生准确说出 Decoder 使用 Masked Multi-Head Attention，在 softmax 之前屏蔽上三角，保留下三角及对角线，从而让每个位置只看到自己与之前已知的 token。学生还主动联系 Q16，先想到 Cross-Attention 的矩形 Score，随后自行区分 Cross-Attention 与当前讨论的 Self-Attention，并确认完整序列自注意力的 Score 为方阵。这部分已掌握，无需重新练习矩阵维度。
+
+补充两点：严格上三角是 softmax 前设为负无穷，softmax 后权重为零；Encoder 仍可使用 Padding Mask，不应概括为 Encoder 完全没有 Mask。因果掩码在 teacher forcing 的训练阶段尤其重要，因为训练时整条目标输入序列通常同时送入 Decoder，各位置的预测可以并行计算，必须屏蔽未来位置以防止标签信息泄露。生成时若只计算最新 Query，且 K、V 中没有未来 token，则天然不存在可访问的未来位置，但仍需根据实际实现处理正确的 mask。
+
+#### 2. 为什么保留对角线不会泄露答案？
+
+课堂追问：既然模型要预测下一个 token，为什么允许当前位置关注自身？学生回答「得学习到起点是什么，如果连对角线都没有，第一个位置相当于空序列」。这抓住了一个实际问题：若所有位置都禁止关注自己，首行没有有效 Key，直接对全负无穷进行 softmax 还可能产生 NaN。但这不是保留对角线的根本理由。
+
+关键在于自回归训练的输入与预测目标错开一个位置。课堂例子：
+
+| 位置 | 1 | 2 | 3 | 4 |
+| --- | --- | --- | --- | --- |
+| Decoder 输入 | BOS | 我 | 爱 | 猫 |
+| 预测目标 | 我 | 爱 | 猫 | EOS |
+| 可见输入 | BOS | BOS、我 | BOS、我、爱 | BOS、我、爱、猫 |
+
+第三个位置可以看到当前已知输入「爱」，但是该位置的预测目标为下一个 token「猫」，并不是「爱」自身。保留对角线使模型充分利用当前位置的已知信息，不会泄露下一 token 的答案。其训练目标为：
+
+$
+P(x_{t+1}\mid x_1,\ldots,x_t).
+$
+
+对于 Encoder-Decoder 任务，还需要条件化于源序列。学生听完该例子后明确表示理解，并结束本题。
+
+### 易错点
+
+- Encoder 的双向注意力不等于完全没有 mask，Padding Mask 仍然适用。
+- softmax 前的禁止位置用负无穷屏蔽，而不是仅把 Score 置零。
+- 训练时整条目标输入可并行处理，但必须用 causal mask 防止查看未来位置。
+- 当前输入 token 与当前位置预测的目标 token 错开一位，保留对角线不会泄露待预测答案。
+- 区分完整序列 Self-Attention、单步缓存解码和 Cross-Attention 的 Score 形状。
+
+---
 
 ## Q18. Transformer 的并行化体现在哪个地方？Decoder 端可以做并行化吗？
 
