@@ -1,11 +1,7 @@
 # %% 加载dependencies
 import os
-for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]:
-    os.environ.pop(k, None)  # 从当前进程环境变量中移除键 k；传入 None 表示若键不存在则忽略不报错
-os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM
-from dotenv import load_dotenv, find_dotenv
 from openai import OpenAI
 from datasets import load_dataset
 
@@ -226,3 +222,63 @@ for name, config in configs.items():
 
 # Dr. Peters and Mrs. Parker visit Mr. Smith to check on him and provide medical and household assistance. Dr. Peters checks Ricky's vaccination records and administers the necessary vaccines, while Mrs. Parker helps locate the missing keys. Additionally, Mrs. Parker picks up sugar, four oranges, and a half gallon of milk from the store to supply Mr. Smith.
 # 这两个怎么会混入第一段对话的内容呢？
+#%% top_k和top_p的执行顺序
+from transformers import TopKLogitsWarper, TopPLogitsWarper
+messages = [{"role": "user", "content": oneorfew_shot(4, 10)}]
+text = tokenizer.apply_chat_template(messages, enable_thinking=False, tokenize=False, add_generation_prompt=True)
+inputs = tokenizer(text, return_tensors="pt").to("cuda")
+
+#生成第一个词的原始打分
+with torch.no_grad():
+    logits = model(**inputs).logits[:, -1, :]
+
+#拿到模型最原始的top10候选词概率
+probs = torch.softmax(logits, dim=-1)[0]
+top10_probs, top10_ids = torch.topk(probs, 10)
+print("===模型的top10===")
+for rank, (prob, id) in enumerate(zip(top10_probs, top10_ids), 1):
+    print(f"第{rank}名：{repr(tokenizer.decode([id]))}概率为{prob.item():.4f}")
+# ===模型的top10===
+# 第1名：'The'概率为0.1406
+# 第2名：'#'概率为0.1245
+# 第3名：'Here'概率为0.1099
+# 第4名：'Mrs'概率为0.0967
+# 第5名：'Dr'概率为0.0854
+# 第6名：'Mr'概率为0.0757
+# 第7名：'A'概率为0.0277
+# 第8名：'This'概率为0.0216
+# 第9名：'**'概率为0.0149
+# 第10名：'In'概率为0.0149
+
+def show_kept(name, warped_logits):
+    kept_ids = torch.where(torch.isfinite(warped_logits[0]))[0]
+    kept_ids = kept_ids[warped_logits[0][kept_ids].argsort(descending=True)]
+    words = [repr(tokenizer.decode([tid])) for tid in kept_ids]
+    print(f"{name} -> 存活 {len(kept_ids)} 个词: {words}")
+
+# 1. 先 K 后 P
+k_step1 = TopKLogitsWarper(5)(None, logits.clone())
+show_kept("先K后P - 第1步 top_k=5", k_step1)
+k_first = TopPLogitsWarper(0.7)(None, k_step1)
+show_kept("先K后P - 第2步 top_p=0.7", k_first)
+
+# 2. 先 P 后 K
+p_step1 = TopPLogitsWarper(0.7)(None, logits.clone())
+show_kept("先P后K - 第1步 top_p=0.7", p_step1)
+p_first = TopKLogitsWarper(5)(None, p_step1)
+show_kept("先P后K - 第2步 top_k=5", p_first)
+# ===模型的top10===
+# 第1名：'The'概率为0.1406
+# 第2名：'#'概率为0.1245
+# 第3名：'Here'概率为0.1099
+# 第4名：'Mrs'概率为0.0967
+# 第5名：'Dr'概率为0.0854
+# 第6名：'Mr'概率为0.0757
+# 第7名：'A'概率为0.0277
+# 第8名：'This'概率为0.0216
+# 第9名：'**'概率为0.0149
+# 第10名：'In'概率为0.0149
+# 先K后P - 第1步 top_k=5 -> 存活 5 个词: ["'The'", "'#'", "'Here'", "'Mrs'", "'Dr'"]
+# 先K后P - 第2步 top_p=0.7 -> 存活 4 个词: ["'The'", "'#'", "'Here'", "'Mrs'"]
+# 先P后K - 第1步 top_p=0.7 -> 存活 10 个词: ["'The'", "'#'", "'Here'", "'Mrs'", "'Dr'", "'Mr'", "'A'", "'This'", "'Summary'", "'Since'"]
+# 先P后K - 第2步 top_k=5 -> 存活 5 个词: ["'The'", "'#'", "'Here'", "'Mrs'", "'Dr'"]
