@@ -1,5 +1,4 @@
 # %% 加载dependencies
-import os
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from openai import OpenAI
@@ -12,7 +11,7 @@ print(dataset)#'id 'dialogue', 'summary', 'topic'
 
 
 # %% 加载模型
-model_dir = "/home/yuteng/.cache/modelscope/models/Qwen--Qwen3.5-0.8B/snapshots/master"
+model_dir = r"D:\DevCache\modelscope\models\Qwen--Qwen3.5-0.8B\snapshots\master"
 tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
 model = AutoModelForCausalLM.from_pretrained(model_dir, trust_remote_code=True, dtype=torch.bfloat16).to("cuda")
 
@@ -43,8 +42,6 @@ def summary_template(prompt, enable_thinking=False, generation_config=None):
     outputs = model.generate(**inputs, max_new_tokens=256, generation_config=generation_config)
     input_len = inputs.input_ids.shape[1]
     return tokenizer.decode(outputs[0][input_len:], skip_special_tokens=True)
-
-
 
 #%% zero-shot prompt模板
 prompt_template = {
@@ -80,7 +77,6 @@ for i, index in enumerate(indices):
         print(f"{name} {index}:", summary)
     print("--------------------------------------------------")
     print(f"human summary {index}:", h_summary)
-
 
 # %% One Shot & few shot prompt
 def oneorfew_shot(num_shots, dialogue_index):

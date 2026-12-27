@@ -12,3 +12,22 @@ __pycache__/
 *.pdf
 *:WPSSyncID
 Interactive-*.ipynb
+
+# Downloaded model weights & local transcription / temp files
+models/
+hf_cache/
+outputs/
+transcribe_*.py
+work_transcribe_*.py
+*_transcript.txt
+cue_scan.py
+keyword_hits.py
+cue_hits.txt
+handoff.md
+
+# Independent nested git repositories
+OpenManus/
+
+# Local study checklists / private course notes
+course_2/task_list_course_2.md
+course_2/post_class_learning_checklist.md
